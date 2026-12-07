@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trip Splitter</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; background: #f4f6f8; color: #1f2933; margin: 0; padding: 24px; }
+  main { max-width: 760px; margin: 0 auto; display: grid; gap: 16px; }
+  h1 { margin: 0 0 4px; font-size: 1.6rem; }
+  section { background: #fff; border-radius: 10px; padding: 16px 18px; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+  h2 { margin: 0 0 10px; font-size: 1.1rem; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input, select, button { font: inherit; padding: 8px 10px; border: 1px solid #c3ccd5; border-radius: 6px; }
+  input { flex: 1 1 140px; min-width: 0; }
+  button { background: #2563eb; color: #fff; border-color: #2563eb; cursor: pointer; }
+  button.secondary { background: #fff; color: #b42318; border-color: #e0a8a3; padding: 4px 10px; }
+  ul { list-style: none; margin: 10px 0 0; padding: 0; }
+  li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid #eef1f4; }
+  li:first-child { border-top: 0; }
+  .msg { color: #b42318; min-height: 1.2em; margin: 8px 0 0; font-size: .9rem; }
+  .muted { color: #6b7785; }
+  .pos { color: #067647; }
+  .neg { color: #b42318; }
+  .split-with { margin-top: 10px; font-size: .9rem; }
+  .checks { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 6px; }
+  .checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .checks input { flex: none; padding: 0; margin: 0; }
+  .stat { display: flex; justify-content: space-between; padding: 4px 0; }
+  .stat strong { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Trip Splitter</h1>
+    <div class="muted">Every expense is split equally between the people ticked for it. Amounts in rupees.</div>
+  </header>
+
+  <section>
+    <h2>People</h2>
+    <div class="row">
+      <input id="personName" type="text" maxlength="30" placeholder="Name" autocomplete="off">
+      <button id="addPerson" type="button">Add person</button>
+    </div>
+    <p class="msg" id="personMsg" role="alert"></p>
+    <ul id="people"></ul>
+  </section>
+
+  <section>
+    <h2>Expenses</h2>
+    <div class="row">
+      <input id="what" type="text" maxlength="60" placeholder="What was it for?" autocomplete="off">
+      <input id="amount" type="text" inputmode="decimal" placeholder="Amount (₹)" autocomplete="off">
+      <select id="payer" aria-label="Who paid"></select>
+      <button id="addExpense" type="button">Add expense</button>
+    </div>
+    <div class="split-with">
+      <span class="muted">Split between (untick anyone who didn't share this):</span>
+      <div class="checks" id="splitWith"></div>
+    </div>
+    <p class="msg" id="expenseMsg" role="alert"></p>
+    <ul id="expenses"></ul>
+  </section>
+
+  <section>
+    <h2>Summary</h2>
+    <div class="stat"><span>Total spent</span><strong id="total">₹0.00</strong></div>
+    <div class="stat"><span>Top spender</span><strong id="top">—</strong></div>
+    <h2 style="margin-top:14px">Balances</h2>
+    <ul id="balances"></ul>
+    <div class="stat" style="border-top:1px solid #eef1f4;margin-top:8px;padding-top:8px">
+      <span>Net of all balances</span><strong id="net">0.00</strong>
+    </div>
+    <h2 style="margin-top:14px">Settle up</h2>
+    <ul id="settle"></ul>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+// All money is kept as whole paise (integers) so nothing drifts.
+let people = [];    // { id, name }
+let expenses = [];  // { id, what, paise, payerId, sharedBy: [personId, ...] }
+let unticked = new Set(); // people currently unticked in the "Split between" boxes
+let nextId = 1;
+
+function formatPaise(paise) {
+  const sign = paise < 0 ? "-" : "";
+  const abs = Math.abs(paise);
+  const rupees = Math.floor(abs / 100);
+  const rest = String(abs % 100).padStart(2, "0");
+  return sign + rupees + "." + rest;
+}
+const rupee = (paise) => "₹" + formatPaise(paise);
+
+const MAX_PAISE = 1000000000; // 1,00,00,000.00 rupees
+
+// Returns { paise } or { error }. Accepts "250", "250.5", "250.50" only:
+// digits, no sign, no commas, no spaces inside, no letters, at most 2 decimals, greater than 0.
+function validateAmount(text) {
+  const t = text.trim();
+  if (!t) return { error: "Please enter an amount." };
+  if (!/^(0|[1-9]\d*)(\.\d+)?$/.test(t)) {
+    return { error: "Amount must be a plain number like 250 or 250.50 (digits only, no signs, commas or letters)." };
+  }
+  if (!/^(0|[1-9]\d*)(\.\d{1,2})?$/.test(t)) {
+    return { error: "Amount can have at most 2 decimal places." };
+  }
+  const [r, f = ""] = t.split(".");
+  const paise = Number(r) * 100 + Number(f.padEnd(2, "0"));
+  if (paise <= 0) return { error: "Amount must be greater than 0." };
+  if (paise > MAX_PAISE) return { error: "Amount is too large (maximum is ₹10000000.00)." };
+  return { paise };
+}
+
+// Returns { name } (cleaned) or { error }. Letters only, single spaces between words.
+function validateName(text) {
+  const name = text.normalize("NFC").trim().replace(/\s+/g, " ");
+  if (!name) return { error: "Please enter a name." };
+  if (name.length > 30) return { error: "Name must be 30 characters or fewer." };
+  if (!/^[\p{L}\p{M}]+( [\p{L}\p{M}]+)*$/u.test(name)) {
+    return { error: "Name can contain only letters and spaces (no numbers or special characters)." };
+  }
+  if (people.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+    return { error: "That name is already added." };
+  }
+  return { name };
+}
+
+// Splits one expense in whole paise between the people who shared it. Each of
+// them owes exactly the same amount. If the expense does not divide evenly, the
+// few leftover paise stay with the person who paid, so nobody else is charged
+// extra and everything still adds up exactly.
+function computeBalances() {
+  const balance = new Map(people.map((p) => [p.id, 0]));
+  const paid = new Map(people.map((p) => [p.id, 0]));
+  let total = 0;
+  for (const e of expenses) {
+    const base = Math.floor(e.paise / e.sharedBy.length);
+    const extra = e.paise - base * e.sharedBy.length;
+    total += e.paise;
+    paid.set(e.payerId, paid.get(e.payerId) + e.paise);
+    balance.set(e.payerId, balance.get(e.payerId) + e.paise - extra);
+    for (const id of e.sharedBy) balance.set(id, balance.get(id) - base);
+  }
+  return { balance, paid, total };
+}
+
+function computeSettlements(balance) {
+  const creditors = [];
+  const debtors = [];
+  for (const p of people) {
+    const b = balance.get(p.id);
+    if (b > 0) creditors.push({ name: p.name, amt: b });
+    else if (b < 0) debtors.push({ name: p.name, amt: -b });
+  }
+  creditors.sort((a, b) => b.amt - a.amt);
+  debtors.sort((a, b) => b.amt - a.amt);
+  const lines = [];
+  let i = 0, j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const pay = Math.min(debtors[i].amt, creditors[j].amt);
+    lines.push({ from: debtors[i].name, to: creditors[j].name, amt: pay });
+    debtors[i].amt -= pay;
+    creditors[j].amt -= pay;
+    if (debtors[i].amt === 0) i++;
+    if (creditors[j].amt === 0) j++;
+  }
+  return lines;
+}
+
+// DOM helpers: user text only ever goes in through textContent.
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function emptyNote(list, text) {
+  const li = el("li", text, "muted");
+  list.appendChild(li);
+}
+
+function render() {
+  // People
+  const peopleList = $("people");
+  peopleList.replaceChildren();
+  if (!people.length) emptyNote(peopleList, "No one yet.");
+  for (const p of people) {
+    const li = el("li");
+    li.appendChild(el("span", p.name));
+    const btn = el("button", "Remove", "secondary");
+    btn.type = "button";
+    btn.addEventListener("click", () => removePerson(p.id));
+    li.appendChild(btn);
+    peopleList.appendChild(li);
+  }
+
+  // Payer dropdown (keep selection if still valid)
+  const select = $("payer");
+  const previous = select.value;
+  select.replaceChildren();
+  for (const p of people) {
+    const opt = el("option", p.name);
+    opt.value = String(p.id);
+    select.appendChild(opt);
+  }
+  if (people.some((p) => String(p.id) === previous)) select.value = previous;
+
+  // "Split between" tick boxes
+  const splitWith = $("splitWith");
+  splitWith.replaceChildren();
+  if (!people.length) splitWith.appendChild(el("span", "No one yet.", "muted"));
+  for (const p of people) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = !unticked.has(p.id);
+    box.addEventListener("change", () => {
+      if (box.checked) unticked.delete(p.id); else unticked.add(p.id);
+    });
+    label.appendChild(box);
+    label.appendChild(el("span", p.name));
+    splitWith.appendChild(label);
+  }
+
+  // Expenses
+  const expList = $("expenses");
+  expList.replaceChildren();
+  if (!expenses.length) emptyNote(expList, "No expenses yet.");
+  for (const e of expenses) {
+    const payer = people.find((p) => p.id === e.payerId);
+    const li = el("li");
+    const left = el("span");
+    left.appendChild(el("strong", e.what));
+    const sharers = people.filter((p) => e.sharedBy.includes(p.id));
+    const sharedText = sharers.length === people.length ? "everyone" : sharers.map((p) => p.name).join(", ");
+    left.appendChild(el("span", " — paid by " + (payer ? payer.name : "unknown") + ", split between " + sharedText, "muted"));
+    li.appendChild(left);
+    const right = el("span");
+    right.appendChild(el("strong", rupee(e.paise)));
+    right.appendChild(document.createTextNode(" "));
+    const del = el("button", "Delete", "secondary");
+    del.type = "button";
+    del.addEventListener("click", () => deleteExpense(e.id));
+    right.appendChild(del);
+    li.appendChild(right);
+    expList.appendChild(li);
+  }
+
+  // Summary
+  const { balance, paid, total } = computeBalances();
+  $("total").textContent = rupee(total);
+
+  let max = 0;
+  for (const v of paid.values()) if (v > max) max = v;
+  const tops = max > 0 ? people.filter((p) => paid.get(p.id) === max).map((p) => p.name) : [];
+  $("top").textContent = tops.length ? tops.join(", ") + " (" + rupee(max) + ")" : "—";
+
+  const balList = $("balances");
+  balList.replaceChildren();
+  if (!people.length) emptyNote(balList, "No one yet.");
+  let net = 0;
+  for (const p of people) {
+    const b = balance.get(p.id);
+    net += b;
+    const li = el("li");
+    li.appendChild(el("span", p.name));
+    li.appendChild(el("strong", (b > 0 ? "+" : "") + rupee(b), b > 0 ? "pos" : b < 0 ? "neg" : ""));
+    balList.appendChild(li);
+  }
+  $("net").textContent = formatPaise(net);
+
+  const settleList = $("settle");
+  settleList.replaceChildren();
+  const lines = computeSettlements(balance);
+  if (!lines.length) emptyNote(settleList, "All settled.");
+  for (const l of lines) {
+    const li = el("li");
+    li.appendChild(el("span", l.from + " pays " + l.to));
+    li.appendChild(el("strong", rupee(l.amt)));
+    settleList.appendChild(li);
+  }
+}
+
+function addPerson() {
+  const result = validateName($("personName").value);
+  if (result.error) { $("personMsg").textContent = result.error; return; }
+  people.push({ id: nextId++, name: result.name });
+  $("personName").value = "";
+  $("personMsg").textContent = "";
+  render();
+}
+
+function removePerson(id) {
+  if (expenses.some((e) => e.payerId === id)) {
+    $("personMsg").textContent = "This person paid for an expense. Delete that expense first.";
+    return;
+  }
+  if (expenses.some((e) => e.sharedBy.length === 1 && e.sharedBy[0] === id)) {
+    $("personMsg").textContent = "An expense is shared only by this person. Delete that expense first.";
+    return;
+  }
+  people = people.filter((p) => p.id !== id);
+  unticked.delete(id);
+  for (const e of expenses) e.sharedBy = e.sharedBy.filter((x) => x !== id);
+  $("personMsg").textContent = "";
+  render();
+}
+
+function addExpense() {
+  const what = $("what").value.trim().replace(/\s+/g, " ");
+  const amount = validateAmount($("amount").value);
+  const payerId = Number($("payer").value);
+  const msg = $("expenseMsg");
+  if (!people.length) { msg.textContent = "Add at least one person first."; return; }
+  if (!what) { msg.textContent = "Please say what the expense was for."; return; }
+  if (what.length > 60) { msg.textContent = "Description must be 60 characters or fewer."; return; }
+  if (amount.error) { msg.textContent = amount.error; return; }
+  if (!people.some((p) => p.id === payerId)) { msg.textContent = "Choose who paid."; return; }
+  const sharedBy = people.filter((p) => !unticked.has(p.id)).map((p) => p.id);
+  if (!sharedBy.length) { msg.textContent = "Tick at least one person to split between."; return; }
+  expenses.push({ id: nextId++, what, paise: amount.paise, payerId, sharedBy });
+  unticked.clear();
+  $("what").value = "";
+  $("amount").value = "";
+  msg.textContent = "";
+  render();
+}
+
+function deleteExpense(id) {
+  expenses = expenses.filter((e) => e.id !== id);
+  render();
+}
+
+$("addPerson").addEventListener("click", addPerson);
+$("addExpense").addEventListener("click", addExpense);
+$("personName").addEventListener("keydown", (ev) => { if (ev.key === "Enter") addPerson(); });
+$("amount").addEventListener("keydown", (ev) => { if (ev.key === "Enter") addExpense(); });
+$("what").addEventListener("keydown", (ev) => { if (ev.key === "Enter") addExpense(); });
+
+render();
+</script>
+</body>
+</html>
